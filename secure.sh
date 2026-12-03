@@ -90,9 +90,9 @@ parse_args()
         --fuse-sec-key-derivation-key)
             if echo "$2" | grep -Eq '^0x?[0-9a-fA-F]+$'; then
                 FUSE_SEC_KEY_DERIVATION_KEY=$2
-                echo "FLAG: FUSE_SEC_KEY_DERIVATION_KEY: ${FUSE_SEC_KEY_DERIVATION_KEY}"
+                echo "FLAG: FUSE_SEC_KEY_DERIVATION_KEY: (set)"
             else
-                echo >&2 "ERROR: FUSE_SEC_KEY_DERIVATION_KEY is not a valid hex number: $2.  Aborting."
+                echo >&2 "ERROR: FUSE_SEC_KEY_DERIVATION_KEY is not a valid hex number.  Aborting."
                 exit 1
             fi
             shift
