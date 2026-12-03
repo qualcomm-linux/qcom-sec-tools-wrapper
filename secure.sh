@@ -23,6 +23,36 @@ FUSE_OEM_PRODUCT_ID=""
 FUSE_SEC_KEY_DERIVATION_KEY="0x00"
 UEFI_KEYS_PATH=""
 
+# Fuses each image blows besides the root certificate hash, the OEM IDs
+# and, in sec.elf, the key derivation key.  The fuses differ per SoC: a
+# default the security profile does not have is left out with a warning,
+# and --basic-fuses / --full-fuses replace a list for a SoC that needs
+# other fuses (sectoolsv2 fuse-blower --help --security-profile <profile>
+# lists them).
+FUSES_BASIC_DEFAULT="\
+    --fuse-oem-secure-boot1-pk-hash-in-fuse --fuse-oem-secure-boot1-auth-en \
+    --fuse-oem-secure-boot2-pk-hash-in-fuse --fuse-oem-secure-boot2-auth-en \
+    --fuse-oem-secure-boot3-pk-hash-in-fuse --fuse-oem-secure-boot3-auth-en"
+FUSES_FULL_DEFAULT="${FUSES_BASIC_DEFAULT} \
+    --fuse-oem-secure-boot-fec-enable --fuse-wdog-en \
+    --fuse-shared-qsee-spiden-disable --fuse-shared-qsee-spniden-disable \
+    --fuse-shared-mss-dbgen-disable --fuse-shared-mss-niden-disable \
+    --fuse-shared-cp-dbgen-disable --fuse-shared-cp-niden-disable \
+    --fuse-shared-ns-dbgen-disable --fuse-shared-ns-niden-disable \
+    --fuse-apps-dbgen-disable --fuse-apps-niden-disable \
+    --fuse-shared-misc-debug-disable \
+    --fuse-eku-enforcement-en \
+    --fuse-anti-rollback-feature-en=0xF \
+    --fuse-read-permissions-write-disable \
+    --fuse-oem-configuration-write-disable \
+    --fuse-secondary-key-derivation-key-read-disable \
+    --fuse-public-key-hash-0-write-disable \
+    --fuse-oem-secure-boot-write-disable \
+    --fuse-secondary-key-derivation-key-write-disable --fuse-secondary-key-derivation-key-fec-enable \
+    --fuse-fec-enables-write-disable"
+FUSES_BASIC=""
+FUSES_FULL=""
+
 # Flags
 DEBUG=0
 # TODO: --force is accepted on the CLI and documented in usage but the
@@ -46,6 +76,18 @@ parse_args()
                 echo >&2 "ERROR: ANTI_ROLLBACK_VERSION is not a valid hex number: $2.  Aborting."
                 exit 1
             fi
+            shift
+            shift
+            ;;
+        --basic-fuses)
+            FUSES_BASIC=$2
+            echo "FLAG: FUSES_BASIC: ${FUSES_BASIC}"
+            shift
+            shift
+            ;;
+        --full-fuses)
+            FUSES_FULL=$2
+            echo "FLAG: FUSES_FULL: ${FUSES_FULL}"
             shift
             shift
             ;;
@@ -193,7 +235,12 @@ parse_args()
             echo "Usage parameters:"
             echo "--anti-rollback-version: hex value supplied to 'sectoolsv2 secure-image' --anti-rollback-version param"
             echo "  (default: ${ANTI_ROLLBACK_VERSION})"
-            echo "--create-sec-elf: generates a sec.elf file in the OUT_DIR.  Requires --fuse-oem-hw-id and --fuse-oem-product-id"
+            echo "--basic-fuses: fuses basic_sec.elf blows besides the root hash and the OEM IDs, replacing the default list"
+            echo "  (default, less what the security profile lacks: $(echo ${FUSES_BASIC_DEFAULT}))"
+            echo "--create-sec-elf: generates basic_sec.elf and sec.elf, each with a fuse list (.txt), in the OUT_DIR."
+            echo "  Requires --fuse-oem-hw-id and --fuse-oem-product-id"
+            echo "--full-fuses: fuses sec.elf blows besides the root hash, the OEM IDs and the key derivation key,"
+            echo "  replacing the default list (default, less what the security profile lacks: $(echo ${FUSES_FULL_DEFAULT}))"
             echo "--debug: enables debug logging"
             echo "--force: force overwrite files (dangerous!)"
             echo "--fuse-oem-hw-id: hex value passed to 'sectoolsv2 fuse-blower' --fuse-oem-hw-id param"
@@ -320,6 +367,86 @@ if [ "${DEBUG}" -eq 1 ]; then
     VERBOSE="--verbose"
 fi
 
+# select_fuses <image> <fuses given on the command line> <default fuses>
+# Print the fuses to blow in <image>.  The fuses differ per SoC, so the
+# defaults are reduced to what the security profile has; a fuse asked for
+# explicitly must exist.
+select_fuses()
+{
+    wanted=$3
+    [ -n "$2" ] && wanted=$2
+    selected=""
+    missing=""
+    for fuse in ${wanted}; do
+        if echo "${PROFILE_FUSES}" | grep -qx -- "${fuse%%=*}"; then
+            selected="${selected} ${fuse}"
+        else
+            missing="${missing} ${fuse%%=*}"
+        fi
+    done
+    if [ -n "${missing}" ]; then
+        if [ -n "$2" ]; then
+            echo >&2 "ERROR: ${SECURITY_PROFILE} has no fuse(s):${missing}.  Aborting."
+            return 1
+        fi
+        echo >&2 "WARNING: ${SECURITY_PROFILE} has no fuse(s):${missing}"
+        echo >&2 "WARNING: $1 will not blow them; check ${1%.elf}.txt and pass the fuses of this SoC if it needs others."
+    fi
+    echo "${selected}"
+}
+
+# create_sec_elf <image> <secret fuse argument, or ""> <fuse arguments>
+create_sec_elf()
+{
+    image=$1
+    secret=$2
+    shift 2
+    ${SECTOOL} fuse-blower ${VERBOSE} \
+        --security-profile ${SECURITY_PROFILE} \
+        --fuse-pk-hash-0=${ROOT_CERT_HASH} \
+        --fuse-oem-hw-id=${FUSE_OEM_HW_ID} --fuse-oem-product-id=${FUSE_OEM_PRODUCT_ID} \
+        "$@" ${secret} \
+        ${FUSE_ROOT_TOTAL_NUM} \
+        --generate --sign --signing-mode=LOCAL \
+        ${ROOT_CERT_COUNT_INDEX} \
+        --root-certificate ${ROOT_CERT_LIST} \
+        --ca-certificate ${KEYS_CA_CERT_FILENAME} --ca-key ${KEYS_CA_KEY_FILENAME} \
+        --outfile ${OUT_DIR}/${image}
+
+    log "> Verifying root hash of ${OUT_DIR}/${image}"
+    ${SECTOOL} fuse-blower ${VERBOSE} --verify-root ${ROOT_CERT_HASH} ${OUT_DIR}/${image}
+    if [ $? -ne 0 ]; then
+        echo >&2 "ERROR: Root hash of ${OUT_DIR}/${image} failed verification.  Aborting."
+        exit 1
+    fi
+    log "> Verified."
+
+    # The fuse list, for checking before the image is programmed.  An
+    # inspection of the image prints the secret it carries, so for such an
+    # image the list is taken from an unsigned one built without the secret.
+    report=${OUT_DIR}/${image%.elf}.txt
+    if [ -z "${secret}" ]; then
+        ${SECTOOL} fuse-blower ${OUT_DIR}/${image} --security-profile ${SECURITY_PROFILE} --inspect > ${report}
+    else
+        ${SECTOOL} fuse-blower \
+            --security-profile ${SECURITY_PROFILE} \
+            --fuse-pk-hash-0=${ROOT_CERT_HASH} \
+            --fuse-oem-hw-id=${FUSE_OEM_HW_ID} --fuse-oem-product-id=${FUSE_OEM_PRODUCT_ID} \
+            "$@" \
+            ${FUSE_ROOT_TOTAL_NUM} \
+            --generate --hash \
+            --outfile ${OUT_DIR}/${image}.report > /dev/null
+        ${SECTOOL} fuse-blower ${OUT_DIR}/${image}.report --security-profile ${SECURITY_PROFILE} --inspect > ${report}
+        rm -f ${OUT_DIR}/${image}.report
+        {
+            echo ""
+            echo "Not listed: ${secret%%=*}, which ${image} blows as well.  The list is"
+            echo "that of an unsigned image without it, as the value is a secret."
+        } >> ${report}
+    fi
+    log "> Fuse list written to ${report}"
+}
+
 # Create basic_sec.elf and sec.elf
 # TOOD: Handle more than 1 root key
 if [ "${CREATE_SEC_ELF}" -eq 1 ]; then
@@ -331,68 +458,43 @@ if [ "${CREATE_SEC_ELF}" -eq 1 ]; then
         ROOT_CERT_COUNT_INDEX="--root-certificate-index ${SIGNING_KEY_INDEX}"
     fi
 
-    log "Creating basic secure boot file (basic_sec.elf)."
-    ${SECTOOL} fuse-blower ${VERBOSE} \
-        --security-profile ${SECURITY_PROFILE} \
-        --fuse-pk-hash-0=${ROOT_CERT_HASH} \
-        --fuse-oem-secure-boot1-pk-hash-in-fuse --fuse-oem-secure-boot1-auth-en \
-        --fuse-oem-secure-boot2-pk-hash-in-fuse --fuse-oem-secure-boot2-auth-en \
-        --fuse-oem-secure-boot3-pk-hash-in-fuse --fuse-oem-secure-boot3-auth-en \
-        --fuse-oem-hw-id=${FUSE_OEM_HW_ID} --fuse-oem-product-id=${FUSE_OEM_PRODUCT_ID} \
-        ${FUSE_ROOT_TOTAL_NUM} \
-        --generate --sign --signing-mode=LOCAL \
-        ${ROOT_CERT_COUNT_INDEX} \
-        --root-certificate ${ROOT_CERT_LIST} \
-        --ca-certificate ${KEYS_CA_CERT_FILENAME} --ca-key ${KEYS_CA_KEY_FILENAME} \
-        --outfile ${OUT_DIR}/basic_sec.elf
+    # sec.elf carries the key derivation key in the clear: keep the images
+    # and their fuse lists to the owner.
+    OLD_UMASK=$(umask)
+    umask 077
 
-    log "> Verifying root hash of ${OUT_DIR}/basic_sec.elf"
-    ${SECTOOL} fuse-blower ${VERBOSE} --verify-root ${ROOT_CERT_HASH} ${OUT_DIR}/basic_sec.elf
-    if [ $? -ne 0 ]; then
-        echo >&2 "ERROR: Root hash of ${OUT_DIR}/basic_sec.elf failed verification.  Aborting."
+    log "Reading the fuses of ${SECURITY_PROFILE}."
+    PROFILE_FUSES=$(${SECTOOL} fuse-blower --help --security-profile ${SECURITY_PROFILE} \
+        | grep -o -- '--fuse-[a-z0-9-]*' | sort -u)
+    if [ -z "${PROFILE_FUSES}" ]; then
+        echo >&2 "ERROR: Could not read the fuses of ${SECURITY_PROFILE} from ${SECTOOL}.  Aborting."
         exit 1
     fi
-    log "> Verified."
+    for fuse in --fuse-pk-hash-0 --fuse-oem-hw-id --fuse-oem-product-id; do
+        if ! echo "${PROFILE_FUSES}" | grep -qx -- "${fuse}"; then
+            echo >&2 "ERROR: ${SECURITY_PROFILE} has no ${fuse} fuse; its fuse layout is not supported.  Aborting."
+            exit 1
+        fi
+    done
 
-    log "Creating complete secure boot file (sec.elf)."
-    ${SECTOOL} fuse-blower ${VERBOSE} \
-        --security-profile ${SECURITY_PROFILE} \
-        --fuse-pk-hash-0=${ROOT_CERT_HASH} \
-        --fuse-oem-secure-boot1-pk-hash-in-fuse --fuse-oem-secure-boot1-auth-en \
-        --fuse-oem-secure-boot2-pk-hash-in-fuse --fuse-oem-secure-boot2-auth-en \
-        --fuse-oem-secure-boot3-pk-hash-in-fuse --fuse-oem-secure-boot3-auth-en \
-        --fuse-oem-secure-boot-fec-enable --fuse-wdog-en \
-        --fuse-shared-qsee-spiden-disable --fuse-shared-qsee-spniden-disable \
-        --fuse-shared-mss-dbgen-disable --fuse-shared-mss-niden-disable \
-        --fuse-shared-cp-dbgen-disable --fuse-shared-cp-niden-disable \
-        --fuse-shared-ns-dbgen-disable --fuse-shared-ns-niden-disable \
-        --fuse-apps-dbgen-disable --fuse-apps-niden-disable \
-        --fuse-shared-misc-debug-disable \
-        --fuse-eku-enforcement-en \
-        --fuse-anti-rollback-feature-en=0xF \
-        --fuse-sec-key-derivation-key=${FUSE_SEC_KEY_DERIVATION_KEY} \
-        --fuse-read-permissions-write-disable \
-        --fuse-oem-configuration-write-disable \
-        --fuse-secondary-key-derivation-key-read-disable \
-        --fuse-public-key-hash-0-write-disable \
-        --fuse-oem-secure-boot-write-disable \
-        --fuse-secondary-key-derivation-key-write-disable --fuse-secondary-key-derivation-key-fec-enable \
-        --fuse-fec-enables-write-disable \
-        --fuse-oem-hw-id=${FUSE_OEM_HW_ID} --fuse-oem-product-id=${FUSE_OEM_PRODUCT_ID} \
-        ${FUSE_ROOT_TOTAL_NUM} \
-        --generate --sign --signing-mode=LOCAL \
-        ${ROOT_CERT_COUNT_INDEX} \
-        --root-certificate ${ROOT_CERT_LIST} \
-        --ca-certificate ${KEYS_CA_CERT_FILENAME} --ca-key ${KEYS_CA_KEY_FILENAME} \
-        --outfile ${OUT_DIR}/sec.elf
-
-    log "> Verifying root hash of ${OUT_DIR}/sec.elf"
-    ${SECTOOL} fuse-blower ${VERBOSE} --verify-root ${ROOT_CERT_HASH} ${OUT_DIR}/sec.elf
-    if [ $? -ne 0 ]; then
-        echo >&2 "ERROR: Root hash of ${OUT_DIR}/sec.elf failed verification.  Aborting."
-        exit 1
+    BASIC_FUSE_ARGS=$(select_fuses basic_sec.elf "${FUSES_BASIC}" "${FUSES_BASIC_DEFAULT}") || exit 1
+    FULL_FUSE_ARGS=$(select_fuses sec.elf "${FUSES_FULL}" "${FUSES_FULL_DEFAULT}") || exit 1
+    # A secret, so it is kept out of the log.
+    if echo "${PROFILE_FUSES}" | grep -qx -- "--fuse-sec-key-derivation-key"; then
+        FUSE_SKDK="--fuse-sec-key-derivation-key=${FUSE_SEC_KEY_DERIVATION_KEY}"
+    else
+        echo >&2 "WARNING: ${SECURITY_PROFILE} has no --fuse-sec-key-derivation-key fuse; sec.elf will not blow it."
+        FUSE_SKDK=""
     fi
-    log "> Verified."
+    log "> Done"
+
+    log "Creating basic secure boot file (basic_sec.elf) with:${BASIC_FUSE_ARGS}"
+    create_sec_elf basic_sec.elf "" ${BASIC_FUSE_ARGS}
+
+    log "Creating complete secure boot file (sec.elf) with:${FULL_FUSE_ARGS}"
+    create_sec_elf sec.elf "${FUSE_SKDK}" ${FULL_FUSE_ARGS}
+    chmod 600 ${OUT_DIR}/basic_sec.elf ${OUT_DIR}/basic_sec.txt ${OUT_DIR}/sec.elf ${OUT_DIR}/sec.txt
+    umask "${OLD_UMASK}"
 fi
 
 # Enforce UEFI Secure Boot
