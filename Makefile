@@ -35,6 +35,13 @@ XMLTOOL      := ./xmltool.py
 
 UEFI_ARG := $(if $(QCOM_UEFI_KEYS),--uefi-keys-path "$(QCOM_UEFI_KEYS)",)
 
+# Fuse Blower stages: <stage>:<image written by secure.sh>.
+FUSE_STAGES := basic:basic_sec.elf full:sec.elf
+
+# Per-SoC fuse lists; empty keeps the defaults of secure.sh.
+FUSE_LIST_ARGS := $(if $(QCOM_FUSE_BASIC_FUSES),--basic-fuses "$(QCOM_FUSE_BASIC_FUSES)",) \
+	$(if $(QCOM_FUSE_FULL_FUSES),--full-fuses "$(QCOM_FUSE_FULL_FUSES)",)
+
 # Signing flags shared by every signimages.sh and secure.sh invocation.
 KEY_ARGS = --sectoolv2 "$$SECTOOL" \
 	--keys-path "$(QCOM_ROT_KEYS)" \
@@ -61,6 +68,7 @@ within() { case "$$1/" in "$$2"/*) return 0 ;; esac; return 1; }; \
 here="$$(realpath -m -- .)"; \
 signdir="$$(realpath -m -- "$(QCOM_SIGNED_BUILD)")"; \
 vipdir="$$(realpath -m -- "$(QCOM_VIP_DIR)")"; \
+fusedir="$$signdir/fuse"; \
 flat=""; \
 if [ -n "$(QCOM_FLAT_BUILD)" ]; then flat="$$(realpath -m -- "$(QCOM_FLAT_BUILD)")"; fi; \
 check_outdir() { \
@@ -108,7 +116,7 @@ fi
 endef
 
 .DEFAULT_GOAL := help
-.PHONY: help config deps deps-clean generate-keys sign-build flash gen-capsule clean
+.PHONY: help config deps deps-clean generate-keys sign-build flash flash-fuse-blower gen-fuse-blower gen-capsule clean
 
 help: ## Show this help
 	@echo "qcom-sec-tools-wrapper -- make targets:"
@@ -193,6 +201,70 @@ flash: ## Flash QCOM_SIGNED_BUILD to a connected device via qdl; never programs 
 		echo "==> Flashing $$signdir (storage=$(QCOM_STORAGE)) with VIP table $$vipdir"; \
 	fi; \
 	cd "$$signdir" && "$$QDL" "$$@" "$(QCOM_FIREHOSE)" rawprogram*.xml patch*.xml
+
+# Fusing is opt-in per invocation: the stage and QCOM_ALLOW_FUSING are only
+# honoured from the command line, so neither can linger in .env or the
+# environment.
+flash-fuse-blower: guard-QCOM_FUSE_STAGE ## Program a Fuse Blower image of the signed build into secdata (IRREVERSIBLE): QCOM_FUSE_STAGE=basic|full QCOM_ALLOW_FUSING=1
+	@$(sh_init); \
+	stage="$(QCOM_FUSE_STAGE)"; \
+	case " $(foreach s,$(FUSE_STAGES),$(firstword $(subst :, ,$(s)))) " in \
+		*" $$stage "*) ;; \
+		*) die "QCOM_FUSE_STAGE must be one of:$(foreach s,$(FUSE_STAGES), $(firstword $(subst :, ,$(s))))" ;; \
+	esac; \
+	need_signed_build; \
+	xml="fuse/rawprogram_secdata-$$stage.xml"; \
+	{ [ -f "$$fusedir/.complete" ] && [ -f "$$signdir/$$xml" ]; } \
+		|| die "$$signdir/$$xml is not an image completed by 'make gen-fuse-blower'; run 'make gen-fuse-blower' first."; \
+	if [ "$(origin QCOM_FUSE_STAGE)" != "command line" ] || [ "$(origin QCOM_ALLOW_FUSING)" != "command line" ] \
+			|| [ "$(QCOM_ALLOW_FUSING)" != 1 ]; then \
+		die "blowing fuses cannot be undone; to proceed run: make flash-fuse-blower QCOM_FUSE_STAGE=$$stage QCOM_ALLOW_FUSING=1"; \
+	fi; \
+	QDL="$$($(FETCHQDL))"; \
+	set -- --allow-fusing --storage "$(QCOM_STORAGE)"; \
+	if [ -z "$(QCOM_VIP_DISABLE)" ]; then \
+		[ -f "$$fusedir/vip-tables-$$stage/DigestsToSign.bin.mbn" ] \
+			|| die "no VIP table in $$fusedir/vip-tables-$$stage; run 'make gen-fuse-blower', or set QCOM_VIP_DISABLE=1 to flash without one."; \
+		set -- "$$@" "--vip-table-path=$$fusedir/vip-tables-$$stage"; \
+	fi; \
+	echo "==> Programming $$xml into secdata (storage=$(QCOM_STORAGE)); this blows fuses"; \
+	cd "$$signdir" && "$$QDL" "$$@" "$(QCOM_FIREHOSE)" "$$xml"
+
+# The staged rawprogram*.xml are only read: each image gets an XML of its
+# own that programs nothing but secdata, so `make flash` cannot fuse.
+# sec.elf carries the key derivation key, so fuse/ is kept to the owner,
+# and .complete marks a set of images whose generation did not fail.
+gen-fuse-blower: guard-QCOM_SEC_PROFILE guard-QCOM_FUSE_OEM_HW_ID guard-QCOM_FUSE_OEM_PRODUCT_ID guard-QCOM_FUSE_SEC_KEY_DERIVATION_KEY deps ## Generate the Fuse Blower images, their secdata XMLs and VIP tables into QCOM_SIGNED_BUILD/fuse (after sign-build)
+	@$(sh_init); \
+	check_outdirs; \
+	need_signed_build; \
+	SECTOOL="$$($(FETCH))"; \
+	SECPROFILE="$$($(FETCHPROFILE))"; \
+	if [ -z "$(QCOM_VIP_DISABLE)" ]; then \
+		$(vip_check_format); \
+		QDL="$$($(FETCHQDL))"; \
+	fi; \
+	echo "==> Generating Fuse Blower images in $$fusedir"; \
+	rm -rf "$$fusedir"; \
+	umask 077; \
+	mkdir -p "$$fusedir"; \
+	$(SECURE) --create-sec-elf $(KEY_ARGS) \
+		--fuse-oem-hw-id "$(QCOM_FUSE_OEM_HW_ID)" \
+		--fuse-oem-product-id "$(QCOM_FUSE_OEM_PRODUCT_ID)" \
+		--fuse-sec-key-derivation-key "$(QCOM_FUSE_SEC_KEY_DERIVATION_KEY)" \
+		$(FUSE_LIST_ARGS) \
+		--out-dir "$$fusedir"; \
+	for entry in $(FUSE_STAGES); do \
+		stage="$${entry%%:*}"; image="$${entry#*:}"; \
+		[ -f "$$fusedir/$$image" ] || die "$(SECURE) did not produce $$fusedir/$$image"; \
+		$(XMLTOOL) secdata-xml --image "$$image" \
+			--out "$$fusedir/rawprogram_secdata-$$stage.xml" "$$signdir"/rawprogram*.xml; \
+		echo "==> Wrote fuse/rawprogram_secdata-$$stage.xml ($$image)"; \
+		if [ -z "$(QCOM_VIP_DISABLE)" ]; then \
+			vip_sign "$$signdir" "$$fusedir/vip-tables-$$stage" --allow-fusing "fuse/rawprogram_secdata-$$stage.xml"; \
+		fi; \
+	done; \
+	touch "$$fusedir/.complete"
 
 gen-capsule: guard-QCOM_ROT_KEYS guard-QCOM_FLAT_BUILD ## Generate a UEFI capsule from the FMP keys (needs the cbsp-boot-utilities submodule)
 	$(GENC) --keys-path "$(QCOM_ROT_KEYS)" --out-dir "$(QCOM_FLAT_BUILD)"
