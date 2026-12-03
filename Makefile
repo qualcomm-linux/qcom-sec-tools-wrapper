@@ -116,7 +116,7 @@ fi
 endef
 
 .DEFAULT_GOAL := help
-.PHONY: help config deps deps-clean generate-keys sign-build flash flash-fuse-blower gen-fuse-blower gen-capsule clean
+.PHONY: help config deps deps-clean generate-keys sign-build flash flash-fuse-blower gen-fuse-blower gen-capsule clean test
 
 help: ## Show this help
 	@echo "qcom-sec-tools-wrapper -- make targets:"
@@ -276,3 +276,7 @@ clean: ## Remove the staged signed build (QCOM_SIGNED_BUILD and QCOM_VIP_DIR)
 	@$(sh_init); \
 	check_outdirs; \
 	rm -rf "$$signdir" "$$signdir.staging" "$$vipdir" "$$vipdir.staging"
+
+# Run with a clean environment so a local .env cannot leak into the tests.
+test: ## Run the test suite
+	@for t in tests/test-*.sh; do env -i PATH="$$PATH" HOME="$$HOME" sh "$$t" || exit 1; done
