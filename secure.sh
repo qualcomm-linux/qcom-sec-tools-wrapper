@@ -398,21 +398,33 @@ fi
 # Enforce UEFI Secure Boot
 if [ ! -z "${UEFI_KEYS_PATH}" ]; then
     log "UEFI: Processing files to enforce secure boot ..."
-    mkdir -p ./mnt/
-
-    # if .orig is missing, copy efi.bin to efi.bin.orig
-    if [ ! -f efi.bin.orig ]; then
-        debug_log "> Copying efi.bin to efi.bin.orig as a backup."
-        cp efi.bin efi.bin.orig
+    # Enroll into the image in OUT_DIR, the one signimages.sh signs.  The
+    # enrollment only adds files, so the signed EFI binaries in it stay
+    # valid and running it again gives the same result.
+    EFI_IMAGE="${OUT_DIR}/efi.bin"
+    if [ ! -f "${EFI_IMAGE}" ]; then
+        if [ ! -f efi.bin ]; then
+            echo >&2 "ERROR: Cannot find ${EFI_IMAGE}.  Aborting."
+            exit 1
+        fi
+        debug_log "> Copying efi.bin to ${OUT_DIR} for modification."
+        cp efi.bin "${EFI_IMAGE}"
     fi
 
-    # always copy efi.bin.orig over the existing efi.bin so we have a clean start
-    debug_log "> Resetting efi.bin to the original backup."
-    cp efi.bin.orig ${OUT_DIR}/efi.bin
+    for auth in DB.auth KEK.auth PK.auth; do
+        if [ ! -f "${UEFI_KEYS_PATH}/${auth}" ]; then
+            echo >&2 "ERROR: Cannot find ${UEFI_KEYS_PATH}/${auth}.  Aborting."
+            exit 1
+        fi
+    done
+
+    mkdir -p ./mnt/
 
     # modify efi.bin
-    debug_log "> Mounting efi.bin for UEFI Secure Boot Enroll modification"
-    sudo mount -t vfat -o loop ${OUT_DIR}/efi.bin ./mnt/
+    debug_log "> Mounting ${EFI_IMAGE} for UEFI Secure Boot Enroll modification"
+    sudo mount -t vfat -o loop "${EFI_IMAGE}" ./mnt/
+    # Do not leave the image mounted when a step below fails.
+    trap 'sudo umount ./mnt; rmdir ./mnt' EXIT
 
     sudo mkdir -p ./mnt/loader/keys/auto
     log "UEFI: efi.bin: Creating loader.conf with secure-boot-enroll force"
@@ -427,6 +439,7 @@ if [ ! -z "${UEFI_KEYS_PATH}" ]; then
     debug_log "$(tree ./mnt)"
     debug_log "> Unmount efi.bin"
     sudo umount ./mnt
+    trap - EXIT
     sync
 
     rmdir ./mnt
